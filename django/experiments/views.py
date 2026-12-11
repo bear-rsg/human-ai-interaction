@@ -4,105 +4,61 @@ from django.urls import reverse
 from django.core.exceptions import PermissionDenied, BadRequest, ObjectDoesNotExist
 from django.db.models import Q
 from django.http import JsonResponse, HttpResponse
-from openai import OpenAI, AzureOpenAI
-from google import genai
 from datetime import datetime
 from . import models
 import io
 import csv
 import random
+import threading
+import requests
 
 
-# Reusable values and functions
+_thread_local = threading.local()
 
 
-# Define the AI Clients dict
-# Note, there must be corresponding AiModelProvider objects in the database
-# for each of the ai services listed below, e.g. Google, OpenAI, etc.
-try:
-    ai_clients = {}
-    for ai_model_provider_obj in models.AiModelProvider.objects.all():
-        api_key = ai_model_provider_obj.api_key
-        ai_model_provider = ai_model_provider_obj.name.upper()
-        # Build ai client for each approved ai service
-        ai_client = None
-        if ai_model_provider == 'OPENAI':
-            ai_client = OpenAI(api_key=api_key)
-        elif ai_model_provider == 'GOOGLE':
-            ai_client = genai.Client(api_key=api_key)
-        elif ai_model_provider == 'UOB_AZURE_OPENAI':
-            ai_client = AzureOpenAI(
-                api_version=ai_model_provider_obj.api_version,
-                azure_endpoint=ai_model_provider_obj.api_endpoint,
-                api_key=api_key
-            )
-        # If ai client has been defined, add it to dict of ai clients
-        if ai_client:
-            ai_clients[ai_model_provider] = ai_client
-except Exception:
-    pass  # expected to fail sometimes, e.g. if AiModelProvider model not yet added to db
+def _get_uob_azure_session():
+    if not hasattr(_thread_local, 'session'):
+        _thread_local.session = requests.Session()
+    return _thread_local.session
 
 
-def get_ai_response_google(experiment_instance, ai_model):
+def get_ai_response_uob_azure(experiment_instance, ai_model, provider):
     """
-    Provide conversation data to Google-based AI model and return the response text
+    Send conversation history to the UoB Azure AI Gateway and return the response text
     """
-
-    # Build conversation history (using past messages from user and model)
-    conversation_history = []
-    # Add initial system instruction for the experiment
-    conversation_history.append(experiment_instance.experiment.initial_prompt_for_ai_responder)
-    # Add all messages of this experiment instance
-    for message in experiment_instance.experimentinstancemessages.all():
+    conversation_history = [
+        {
+            'role': 'system',
+            'content': experiment_instance.experiment.initial_prompt_for_ai_responder,
+        }
+    ]
+    for is_sender_ai, text in experiment_instance.experimentinstancemessages.values_list('is_sender_ai', 'text'):
         conversation_history.append({
-            'role': 'model' if message.is_sender_ai else 'user',
-            'parts': [{'text': message.text}]
+            'role': 'assistant' if is_sender_ai else 'user',
+            'content': text,
         })
 
-    try:
-        response = ai_clients['GOOGLE'].models.generate_content(
-            model=ai_model,  # e.g. "gemini-2.0-flash"
-            config=genai.types.GenerateContentConfig(
-                max_output_tokens=500,
-                temperature=0.1
-            ),
-            contents=conversation_history
-        )
-        return response.text.strip()
-
-    except genai.errors.ServerError as e:
-        print(e)
-
-
-def get_ai_response_openai(experiment_instance, ai_model, ai_client_name):
-    """
-    Provide conversation data to OpenAI-based AI model and return the response text
-    """
-
-    # Build conversation history (using past messages from user and model)
-    conversation_history = []
-    experiment_instance.experiment.initial_prompt_for_ai_responder
-    # Add initial system instruction for the experiment
-    conversation_history.append({
-        'role': 'system',
-        'content': experiment_instance.experiment.initial_prompt_for_ai_responder
-    })
-    # Add all messages of this experiment instance
-    for message in experiment_instance.experimentinstancemessages.all():
-        conversation_history.append({
-            'role': 'assistant' if message.is_sender_ai else 'user',
-            'content': message.text
-        })
+    endpoint = provider.api_endpoint.rstrip('/')
+    url = f"{endpoint}/{ai_model}/chat/completions"
+    headers = {
+        'Content-Type': 'application/json',
+        'Ocp-Apim-Subscription-Key': provider.api_key,
+    }
+    params = {'api-version': provider.api_version}
 
     try:
-        response = ai_clients[ai_client_name].chat.completions.create(
-            model=ai_model,  # e.g. "gpt-4o"
-            messages=conversation_history
+        response = _get_uob_azure_session().post(
+            url,
+            headers=headers,
+            params=params,
+            json={'messages': conversation_history},
+            timeout=(5, 60),  # 5s to connect, 60s to wait for the LLM reply
         )
-        return response.choices[0].message.content.strip()
-
-    except Exception as e:
-        print(e)
+        response.raise_for_status()
+        return response.json()['choices'][0]['message']['content'].strip()
+    except requests.RequestException as e:
+        print(f"UoB Azure API error: {e}", flush=True)
+        return None
 
 
 def get_experiment_instance(pk, user):
@@ -473,14 +429,10 @@ def experiment_instance_message_new_ai(request, pk):
 
     # Build response text (using the appropriate AI model provider for this experiment instance)
     response_text = None
-    ai_model_provider = experiment_instance.experiment.ai_model.ai_model_provider.name.upper()
+    provider = experiment_instance.experiment.ai_model.ai_model_provider
     ai_model = experiment_instance.experiment.ai_model.name
-    if ai_model_provider == 'GOOGLE':
-        response_text = get_ai_response_google(experiment_instance, ai_model)
-    elif ai_model_provider == 'OPENAI':
-        response_text = get_ai_response_openai(experiment_instance, ai_model, ai_model_provider)
-    elif ai_model_provider == 'UOB_AZURE_OPENAI':
-        response_text = get_ai_response_openai(experiment_instance, ai_model, ai_model_provider)
+
+    response_text = get_ai_response_uob_azure(experiment_instance, ai_model, provider)
 
     # Create a new ExperimentInstanceMessage object with the response text
     success = False
