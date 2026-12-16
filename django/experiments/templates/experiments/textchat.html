@@ -62,6 +62,11 @@
 <script>
 $(document).ready(function(){
 
+    // If a user is a participant (e.g. originator or responder) and if the 'complete survey' button is set, then automatically take them to it
+    {% if user == experiment_instance.originator or user == experiment_instance.responder %}
+        $('#experiments-textchat-chat-completesurvey').trigger('click');
+    {% endif %}
+
     var userRoleInExperimentInstance = '{{ user_position_in_experiment_instance }}';
     var userRoleSpeaksSecond = '{{ experiment_instance.experiment.speaks_second }}';
     var isExperimentInstanceActive  = '{{ is_experiment_instance_active }}' == 'True';
